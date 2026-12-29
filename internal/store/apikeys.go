@@ -104,7 +104,7 @@ func (s *Store) LookupAPIKey(ctx context.Context, rawSecret string) (userID int6
 		UPDATE api_keys k
 		SET last_used_at = now()
 		FROM users u
-		WHERE k.token_hash = $1 AND u.id = k.user_id
+		WHERE k.token_hash = $1 AND u.id = k.user_id AND u.disabled = FALSE
 		RETURNING u.id, u.role`, sum[:],
 	).Scan(&userID, &role)
 	return userID, role, err

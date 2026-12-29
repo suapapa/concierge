@@ -39,6 +39,32 @@ definitions:
       totalSize:
         type: integer
     type: object
+  main.AuthMeResponse:
+    properties:
+      authMethod:
+        type: string
+      authenticated:
+        type: boolean
+      loginUrl:
+        type: string
+      providerName:
+        type: string
+      user:
+        $ref: '#/definitions/main.AuthUser'
+    type: object
+  main.AuthUser:
+    properties:
+      displayName:
+        type: string
+      email:
+        type: string
+      id:
+        type: integer
+      pictureUrl:
+        type: string
+      role:
+        type: string
+    type: object
   main.CreateAPIKeyResponse:
     properties:
       createdAt:
@@ -50,6 +76,11 @@ definitions:
       label:
         type: string
       prefix:
+        type: string
+    type: object
+  main.LogoutResponse:
+    properties:
+      logoutUrl:
         type: string
     type: object
   store.APIKeyMeta:
@@ -65,15 +96,34 @@ definitions:
       prefix:
         type: string
     type: object
+  store.SessionMeta:
+    properties:
+      absoluteExpiresAt:
+        type: string
+      createdAt:
+        type: string
+      current:
+        type: boolean
+      expiresAt:
+        type: string
+      id:
+        type: integer
+      ipAddress:
+        type: string
+      lastUsedAt:
+        type: string
+      userAgent:
+        type: string
+    type: object
   store.User:
     properties:
       dailyMaxUploads:
         type: integer
+      disabled:
+        type: boolean
       displayName:
         type: string
       email:
-        type: string
-      googleSub:
         type: string
       id:
         type: integer
@@ -81,6 +131,10 @@ definitions:
         type: integer
       maxSingleFileBytes:
         type: integer
+      oidcIssuer:
+        type: string
+      oidcSubject:
+        type: string
       pictureUrl:
         type: string
       role:
@@ -94,7 +148,7 @@ info:
     name: Homin Lee
     url: https://github.com/suapapa
   description: A temporary file storage service with TTL support, PostgreSQL, and
-    Google OAuth.
+    OIDC login (Keycloak, Google, etc.).
   license:
     name: MIT
     url: https://opensource.org/licenses/MIT
@@ -134,9 +188,10 @@ paths:
     patch:
       consumes:
       - application/json
-      description: 'Sets role to admin or guest and/or storage quotas. Omitted fields
-        are left unchanged. Cannot demote the last remaining admin. Defaults for new
-        users: 100 MiB pool, 10 MiB per file, 10 uploads per UTC day.'
+      description: 'Sets role to admin or guest, enables/disables the account, and/or
+        updates storage quotas. Omitted fields are left unchanged. Cannot demote or
+        disable the last remaining active admin. Defaults for new users: 100 MiB pool,
+        10 MiB per file, 10 uploads per UTC day.'
       parameters:
       - description: User id
         in: path
@@ -178,7 +233,7 @@ paths:
             type: object
       security:
       - BearerAuth: []
-      summary: Update user (role and quotas)
+      summary: Update user (role, status, and quotas)
       tags:
       - admin
   /api-keys:
@@ -298,13 +353,33 @@ paths:
       - api-keys
   /auth/logout:
     post:
-      description: Deletes the server-side session for the concierge_session cookie.
+      description: Deletes the server-side session for the concierge_session cookie
+        and clears the cookie. Returns 200 with logoutUrl when RP-Initiated Logout
+        is enabled, otherwise 204.
+      produces:
+      - application/json
       responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/main.LogoutResponse'
         "204":
           description: No content
-      security:
-      - BearerAuth: []
       summary: Log out
+      tags:
+      - auth
+  /auth/me:
+    get:
+      description: Returns whether the caller is authenticated, how they authenticated,
+        and the user summary. Never returns 401.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/main.AuthMeResponse'
+      summary: Get current auth status
       tags:
       - auth
   /health:
@@ -312,7 +387,7 @@ paths:
       consumes:
       - application/json
       description: Check if the service is healthy by verifying temporary directory
-        access, active refs file readability, and PostgreSQL connectivity.
+        access, active download ref store (PostgreSQL), and database connectivity.
       produces:
       - application/json
       responses:
@@ -336,9 +411,9 @@ paths:
       consumes:
       - multipart/form-data
       description: 'Upload a file and get a unique key. Requires session cookie (after
-        Google login), `Authorization: Bearer concierge_…` user API key (database
-        mode), or legacy Bearer token. Owner is the logged-in user; legacy uploads
-        use owner 0.'
+        OIDC login), `Authorization: Bearer concierge_…` user API key (database mode),
+        or legacy Bearer token. Owner is the logged-in user; legacy uploads use owner
+        0.'
       parameters:
       - description: File to upload
         in: formData
@@ -472,6 +547,115 @@ paths:
       summary: Get a file by key
       tags:
       - luggage
+  /sessions:
+    delete:
+      description: When query parameter others=true, revokes every session except
+        the current cookie session. Otherwise revokes all sessions and clears the
+        cookie.
+      parameters:
+      - description: If true, keep only the current session
+        in: query
+        name: others
+        type: boolean
+      responses:
+        "204":
+          description: No content
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+      summary: Revoke multiple sessions
+      tags:
+      - sessions
+    get:
+      description: Returns metadata for active sessions owned by the current user.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/store.SessionMeta'
+            type: array
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+      summary: List active sessions
+      tags:
+      - sessions
+  /sessions/{id}:
+    delete:
+      description: Deletes a session by id if it belongs to the signed-in user. Clears
+        the session cookie if revoking the current session.
+      parameters:
+      - description: Session id
+        in: path
+        name: id
+        required: true
+        type: integer
+      responses:
+        "204":
+          description: No content
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+      summary: Revoke a session
+      tags:
+      - sessions
   /stat:
     get:
       consumes:
@@ -510,7 +694,7 @@ securityDefinitions:
     name: Authorization
     type: apiKey
   SessionCookie:
-    description: Opaque session cookie set after successful Google OAuth callback.
+    description: Opaque session cookie set after successful OIDC login callback.
     in: cookie
     name: concierge_session
     type: apiKey

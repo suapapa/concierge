@@ -9,11 +9,18 @@ import (
 )
 
 const (
-	defaultTmpDir = "./concierge_archive/"
-	defaultPort   = "8080"
-	defaultTokenPath  = "/secret/token"
-	defaultSessionTTL = 7 * 24 * time.Hour
+	defaultTmpDir        = "./concierge_archive/"
+	defaultPort          = "8080"
+	defaultTokenPath     = "/secret/token"
+	defaultSessionTTL    = 7 * 24 * time.Hour
+	defaultSessionMaxTTL = 30 * 24 * time.Hour
+	defaultRedirectURL   = "http://localhost:8080/api/v1/auth/callback"
 )
+
+// DefaultOIDCScopes are requested during OIDC login when CONCIERGE_OIDC_SCOPES is unset.
+func DefaultOIDCScopes() []string {
+	return []string{"openid", "email", "profile"}
+}
 
 // Config is runtime configuration for the Concierge server.
 type Config struct {
@@ -27,16 +34,26 @@ type Config struct {
 	DatabaseURL string
 	// LuggageBackfill, when true (e.g. CONCIERGE_LUGGAGE_BACKFILL=1), runs a one-time yaml→DB scan at startup then clears each info.yaml.
 	LuggageBackfill bool
-	// Google OAuth (required).
-	GoogleClientID     string
-	GoogleClientSecret string
-	OAuthRedirectURL   string
-	// SessionSecret is used for OAuth state signing and cookies; must be at least 16 bytes.
+	// OIDC authentication (required for HTTP server mode; supports Keycloak, Google, or any OIDC IdP).
+	OIDCIssuerURL             string
+	OIDCClientID              string
+	OIDCClientSecret          string
+	OIDCRedirectURL           string
+	OIDCScopes                []string
+	OIDCProviderName          string
+	OIDCEndSessionEnabled     bool
+	OIDCPostLogoutRedirectURL string
+	// SessionSecret is used for OIDC transaction cookie signing; must be at least 16 bytes.
 	SessionSecret string
-	// BootstrapAdminEmails: first-time users with these emails (lowercased) get role admin.
+	// BootstrapAdminEmails: first-time users with these verified emails (lowercased) get role admin.
 	BootstrapAdminEmails []string
-	SessionTTL           time.Duration
-	// PostLoginRedirect is the path or URL users hit after successful OAuth (default "/").
+	// SessionTTL is the rolling idle lifetime of a session cookie/row.
+	SessionTTL time.Duration
+	// SessionMaxTTL is the absolute maximum lifetime of a session from login time.
+	SessionMaxTTL time.Duration
+	// SessionSliding extends session expiry on activity up to SessionMaxTTL.
+	SessionSliding bool
+	// PostLoginRedirect is the path or URL users hit after successful OIDC login (default "/").
 	PostLoginRedirect string
 	// CookieSecure sets the Secure flag on auth cookies (use true behind HTTPS).
 	CookieSecure bool
@@ -87,11 +104,17 @@ func (c *Config) Validate() error {
 	if c.LuggageExpirySweepInterval < 0 {
 		return fmt.Errorf("luggage expiry sweep interval must not be negative")
 	}
-	if c.GoogleClientID == "" || c.GoogleClientSecret == "" || c.OAuthRedirectURL == "" {
-		return fmt.Errorf("%sGOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and OAUTH_REDIRECT_URL are required", envPrefix)
+	if c.OIDCIssuerURL == "" || c.OIDCClientID == "" || c.OIDCClientSecret == "" || c.OIDCRedirectURL == "" {
+		return fmt.Errorf("%sOIDC_ISSUER_URL, %sOIDC_CLIENT_ID, %sOIDC_CLIENT_SECRET, and %sOIDC_REDIRECT_URL are required", envPrefix, envPrefix, envPrefix, envPrefix)
 	}
 	if len(c.SessionSecret) < 16 {
 		return fmt.Errorf("%sSESSION_SECRET must be at least 16 characters", envPrefix)
+	}
+	if c.SessionTTL <= 0 {
+		return fmt.Errorf("%sSESSION_TTL must be positive", envPrefix)
+	}
+	if c.SessionMaxTTL < c.SessionTTL {
+		return fmt.Errorf("%sSESSION_MAX_TTL must be greater than or equal to %sSESSION_TTL", envPrefix, envPrefix)
 	}
 	return nil
 }
@@ -99,16 +122,19 @@ func (c *Config) Validate() error {
 // Default returns baseline defaults before flag parsing overrides them.
 func Default() Config {
 	return Config{
-		TmpDir:            defaultTmpDir,
+		TmpDir: defaultTmpDir,
 		// Align with store.DefaultMaxSingleFileBytes so min(-l, per-user) does not
 		// undercut new-user DB quotas; operators still tighten with -l.
 		SizeLimit:         int(store.DefaultMaxSingleFileBytes),
 		Port:              defaultPort,
 		Release:           false,
 		TokenPath:         defaultTokenPath,
+		OIDCRedirectURL:   defaultRedirectURL,
+		OIDCScopes:        DefaultOIDCScopes(),
 		SessionTTL:        defaultSessionTTL,
+		SessionMaxTTL:     defaultSessionMaxTTL,
+		SessionSliding:    true,
 		PostLoginRedirect: "/",
-		OAuthRedirectURL:  "http://localhost:8080/api/v1/auth/google/callback",
 		StaticUIDir:       "fe/dist",
 
 		LuggageExpirySweepInterval: time.Minute,

@@ -17,6 +17,33 @@ export type StatResponse = {
   keys: KeyStat[];
 };
 
+export type AuthUser = {
+  id: number;
+  email: string;
+  displayName?: string;
+  pictureUrl?: string;
+  role: string;
+};
+
+export type AuthMeResponse = {
+  authenticated: boolean;
+  providerName?: string;
+  loginUrl: string;
+  authMethod?: string;
+  user?: AuthUser;
+};
+
+export type SessionMeta = {
+  id: number;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  absoluteExpiresAt: string;
+  userAgent?: string;
+  ipAddress?: string;
+  current: boolean;
+};
+
 export type APIKeyMeta = {
   id: number;
   prefix: string;
@@ -33,14 +60,16 @@ export type CreateAPIKeyResponse = {
   createdAt: string;
 };
 
-/** User row from GET /admin/users (includes per-user quotas). */
+/** User row from GET /admin/users (includes per-user quotas and disabled status). */
 export type UserRow = {
   id: number;
-  googleSub: string;
+  oidcIssuer: string;
+  oidcSubject: string;
   email: string;
   displayName?: string;
   pictureUrl?: string;
   role: string;
+  disabled: boolean;
   maxPoolBytes: number;
   maxSingleFileBytes: number;
   dailyMaxUploads: number;

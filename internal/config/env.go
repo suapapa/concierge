@@ -23,31 +23,89 @@ func (c *Config) ApplyEnv() {
 	if v := os.Getenv(envPrefix + "LUGGAGE_BACKFILL"); v != "" {
 		c.LuggageBackfill = parseTruthyEnv(v)
 	}
-	if v := os.Getenv(envPrefix + "GOOGLE_CLIENT_ID"); v != "" {
-		c.GoogleClientID = v
+	if v := os.Getenv(envPrefix + "OIDC_ISSUER_URL"); v != "" {
+		c.OIDCIssuerURL = strings.TrimSpace(v)
 	}
-	if v := os.Getenv(envPrefix + "GOOGLE_CLIENT_SECRET"); v != "" {
-		c.GoogleClientSecret = v
+	if v := os.Getenv(envPrefix + "OIDC_CLIENT_ID"); v != "" {
+		c.OIDCClientID = strings.TrimSpace(v)
 	}
-	if v := os.Getenv(envPrefix + "OAUTH_REDIRECT_URL"); v != "" {
-		c.OAuthRedirectURL = v
+	if v := os.Getenv(envPrefix + "OIDC_CLIENT_SECRET"); v != "" {
+		c.OIDCClientSecret = strings.TrimSpace(v)
 	}
+	if v := os.Getenv(envPrefix + "OIDC_REDIRECT_URL"); v != "" {
+		c.OIDCRedirectURL = strings.TrimSpace(v)
+	}
+	if v := os.Getenv(envPrefix + "OIDC_SCOPES"); v != "" {
+		c.OIDCScopes = parseScopeList(v)
+	}
+	if v := os.Getenv(envPrefix + "OIDC_PROVIDER_NAME"); v != "" {
+		c.OIDCProviderName = strings.TrimSpace(v)
+	}
+	if v := os.Getenv(envPrefix + "OIDC_END_SESSION"); v != "" {
+		if b, ok := parseBoolEnv(v); ok {
+			c.OIDCEndSessionEnabled = b
+		}
+	}
+	if v := os.Getenv(envPrefix + "OIDC_POST_LOGOUT_REDIRECT_URL"); v != "" {
+		c.OIDCPostLogoutRedirectURL = strings.TrimSpace(v)
+	}
+
+	// Legacy Google OAuth env fallbacks.
+	if c.OIDCClientID == "" {
+		if v := strings.TrimSpace(os.Getenv(envPrefix + "GOOGLE_CLIENT_ID")); v != "" {
+			c.OIDCClientID = v
+			if c.OIDCIssuerURL == "" {
+				c.OIDCIssuerURL = "https://accounts.google.com"
+			}
+			if c.OIDCProviderName == "" {
+				c.OIDCProviderName = "Google"
+			}
+		}
+	}
+	if c.OIDCClientSecret == "" {
+		if v := strings.TrimSpace(os.Getenv(envPrefix + "GOOGLE_CLIENT_SECRET")); v != "" {
+			c.OIDCClientSecret = v
+		}
+	}
+	if os.Getenv(envPrefix+"OIDC_REDIRECT_URL") == "" {
+		if v := strings.TrimSpace(os.Getenv(envPrefix + "OAUTH_REDIRECT_URL")); v != "" {
+			c.OIDCRedirectURL = v
+		}
+	}
+
 	if v := os.Getenv(envPrefix + "SESSION_SECRET"); v != "" {
 		c.SessionSecret = v
 	}
 	if v := os.Getenv(envPrefix + "BOOTSTRAP_ADMIN_EMAILS"); v != "" {
 		c.BootstrapAdminEmails = parseEmailList(v)
 	}
+	sessionMaxExplicit := false
 	if v := os.Getenv(envPrefix + "SESSION_TTL"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			c.SessionTTL = d
+		}
+	}
+	if v := os.Getenv(envPrefix + "SESSION_MAX_TTL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.SessionMaxTTL = d
+			sessionMaxExplicit = true
+		}
+	}
+	if !sessionMaxExplicit && c.SessionTTL > c.SessionMaxTTL {
+		c.SessionMaxTTL = c.SessionTTL
+	}
+	if v := os.Getenv(envPrefix + "SESSION_SLIDING"); v != "" {
+		if b, ok := parseBoolEnv(v); ok {
+			c.SessionSliding = b
 		}
 	}
 	if v := os.Getenv(envPrefix + "POST_LOGIN_REDIRECT"); v != "" {
 		c.PostLoginRedirect = v
 	}
 	if v := os.Getenv(envPrefix + "COOKIE_SECURE"); v != "" {
-		c.CookieSecure = strings.EqualFold(v, "1") || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+		if b, ok := parseBoolEnv(v); ok {
+			c.CookieSecure = b
+		}
 	}
 	if v := os.Getenv(envPrefix + "STATIC_UI_DIR"); v != "" {
 		c.StaticUIDir = v
@@ -68,8 +126,46 @@ func (c *Config) ApplyEnv() {
 }
 
 func parseTruthyEnv(s string) bool {
-	s = strings.TrimSpace(strings.ToLower(s))
-	return s == "1" || s == "true" || s == "yes"
+	b, ok := parseBoolEnv(s)
+	return ok && b
+}
+
+func parseBoolEnv(s string) (bool, bool) {
+	switch strings.TrimSpace(strings.ToLower(s)) {
+	case "1", "true", "yes":
+		return true, true
+	case "0", "false", "no":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func parseScopeList(s string) []string {
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	})
+	seen := make(map[string]struct{}, len(parts)+1)
+	out := make([]string, 0, len(parts)+1)
+	hasOpenID := false
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if p == "openid" {
+			hasOpenID = true
+		}
+		out = append(out, p)
+	}
+	if !hasOpenID {
+		out = append([]string{"openid"}, out...)
+	}
+	return out
 }
 
 func parseEmailList(s string) []string {

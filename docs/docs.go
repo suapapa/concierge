@@ -76,14 +76,14 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Sets role to admin or guest and/or storage quotas. Omitted fields are left unchanged. Cannot demote the last remaining admin. Defaults for new users: 100 MiB pool, 10 MiB per file, 10 uploads per UTC day.",
+                "description": "Sets role to admin or guest, enables/disables the account, and/or updates storage quotas. Omitted fields are left unchanged. Cannot demote or disable the last remaining active admin. Defaults for new users: 100 MiB pool, 10 MiB per file, 10 uploads per UTC day.",
                 "consumes": [
                     "application/json"
                 ],
                 "tags": [
                     "admin"
                 ],
-                "summary": "Update user (role and quotas)",
+                "summary": "Update user (role, status, and quotas)",
                 "parameters": [
                     {
                         "type": "integer",
@@ -329,26 +329,50 @@ const docTemplate = `{
         },
         "/auth/logout": {
             "post": {
-                "security": [
-                    {
-                        "BearerAuth": []
-                    }
+                "description": "Deletes the server-side session for the concierge_session cookie and clears the cookie. Returns 200 with logoutUrl when RP-Initiated Logout is enabled, otherwise 204.",
+                "produces": [
+                    "application/json"
                 ],
-                "description": "Deletes the server-side session for the concierge_session cookie.",
                 "tags": [
                     "auth"
                 ],
                 "summary": "Log out",
                 "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/main.LogoutResponse"
+                        }
+                    },
                     "204": {
                         "description": "No content"
                     }
                 }
             }
         },
+        "/auth/me": {
+            "get": {
+                "description": "Returns whether the caller is authenticated, how they authenticated, and the user summary. Never returns 401.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Get current auth status",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/main.AuthMeResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/health": {
             "get": {
-                "description": "Check if the service is healthy by verifying temporary directory access, active refs file readability, and PostgreSQL connectivity.",
+                "description": "Check if the service is healthy by verifying temporary directory access, active download ref store (PostgreSQL), and database connectivity.",
                 "consumes": [
                     "application/json"
                 ],
@@ -388,7 +412,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Upload a file and get a unique key. Requires session cookie (after Google login), ` + "`" + `Authorization: Bearer concierge_…` + "`" + ` user API key (database mode), or legacy Bearer token. Owner is the logged-in user; legacy uploads use owner 0.",
+                "description": "Upload a file and get a unique key. Requires session cookie (after OIDC login), ` + "`" + `Authorization: Bearer concierge_…` + "`" + ` user API key (database mode), or legacy Bearer token. Owner is the logged-in user; legacy uploads use owner 0.",
                 "consumes": [
                     "multipart/form-data"
                 ],
@@ -590,6 +614,177 @@ const docTemplate = `{
                 }
             }
         },
+        "/sessions": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    },
+                    {
+                        "SessionCookie": []
+                    }
+                ],
+                "description": "Returns metadata for active sessions owned by the current user.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "sessions"
+                ],
+                "summary": "List active sessions",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/store.SessionMeta"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    },
+                    {
+                        "SessionCookie": []
+                    }
+                ],
+                "description": "When query parameter others=true, revokes every session except the current cookie session. Otherwise revokes all sessions and clears the cookie.",
+                "tags": [
+                    "sessions"
+                ],
+                "summary": "Revoke multiple sessions",
+                "parameters": [
+                    {
+                        "type": "boolean",
+                        "description": "If true, keep only the current session",
+                        "name": "others",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/sessions/{id}": {
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    },
+                    {
+                        "SessionCookie": []
+                    }
+                ],
+                "description": "Deletes a session by id if it belongs to the signed-in user. Clears the session cookie if revoking the current session.",
+                "tags": [
+                    "sessions"
+                ],
+                "summary": "Revoke a session",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Session id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/stat": {
             "get": {
                 "security": [
@@ -698,6 +893,46 @@ const docTemplate = `{
                 }
             }
         },
+        "main.AuthMeResponse": {
+            "type": "object",
+            "properties": {
+                "authMethod": {
+                    "type": "string"
+                },
+                "authenticated": {
+                    "type": "boolean"
+                },
+                "loginUrl": {
+                    "type": "string"
+                },
+                "providerName": {
+                    "type": "string"
+                },
+                "user": {
+                    "$ref": "#/definitions/main.AuthUser"
+                }
+            }
+        },
+        "main.AuthUser": {
+            "type": "object",
+            "properties": {
+                "displayName": {
+                    "type": "string"
+                },
+                "email": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "pictureUrl": {
+                    "type": "string"
+                },
+                "role": {
+                    "type": "string"
+                }
+            }
+        },
         "main.CreateAPIKeyResponse": {
             "type": "object",
             "properties": {
@@ -714,6 +949,14 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "prefix": {
+                    "type": "string"
+                }
+            }
+        },
+        "main.LogoutResponse": {
+            "type": "object",
+            "properties": {
+                "logoutUrl": {
                     "type": "string"
                 }
             }
@@ -738,19 +981,48 @@ const docTemplate = `{
                 }
             }
         },
+        "store.SessionMeta": {
+            "type": "object",
+            "properties": {
+                "absoluteExpiresAt": {
+                    "type": "string"
+                },
+                "createdAt": {
+                    "type": "string"
+                },
+                "current": {
+                    "type": "boolean"
+                },
+                "expiresAt": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "ipAddress": {
+                    "type": "string"
+                },
+                "lastUsedAt": {
+                    "type": "string"
+                },
+                "userAgent": {
+                    "type": "string"
+                }
+            }
+        },
         "store.User": {
             "type": "object",
             "properties": {
                 "dailyMaxUploads": {
                     "type": "integer"
                 },
+                "disabled": {
+                    "type": "boolean"
+                },
                 "displayName": {
                     "type": "string"
                 },
                 "email": {
-                    "type": "string"
-                },
-                "googleSub": {
                     "type": "string"
                 },
                 "id": {
@@ -761,6 +1033,12 @@ const docTemplate = `{
                 },
                 "maxSingleFileBytes": {
                     "type": "integer"
+                },
+                "oidcIssuer": {
+                    "type": "string"
+                },
+                "oidcSubject": {
+                    "type": "string"
                 },
                 "pictureUrl": {
                     "type": "string"
@@ -780,7 +1058,7 @@ const docTemplate = `{
             "in": "header"
         },
         "SessionCookie": {
-            "description": "Opaque session cookie set after successful Google OAuth callback.",
+            "description": "Opaque session cookie set after successful OIDC login callback.",
             "type": "apiKey",
             "name": "concierge_session",
             "in": "cookie"
@@ -795,7 +1073,7 @@ var SwaggerInfo = &swag.Spec{
 	BasePath:         "/api/v1",
 	Schemes:          []string{},
 	Title:            "Concierge API",
-	Description:      "A temporary file storage service with TTL support, PostgreSQL, and Google OAuth.",
+	Description:      "A temporary file storage service with TTL support, PostgreSQL, and OIDC login (Keycloak, Google, etc.).",
 	InfoInstanceName: "swagger",
 	SwaggerTemplate:  docTemplate,
 	LeftDelim:        "{{",

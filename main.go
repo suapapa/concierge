@@ -1,6 +1,6 @@
 // @title           Concierge API
 // @version         1.0
-// @description     A temporary file storage service with TTL support, PostgreSQL, and Google OAuth.
+// @description     A temporary file storage service with TTL support, PostgreSQL, and OIDC login (Keycloak, Google, etc.).
 
 // @contact.name   Homin Lee
 // @contact.url    https://github.com/suapapa
@@ -20,7 +20,7 @@
 // @securityDefinitions.apikey SessionCookie
 // @in cookie
 // @name concierge_session
-// @description Opaque session cookie set after successful Google OAuth callback.
+// @description Opaque session cookie set after successful OIDC login callback.
 
 package main
 
@@ -99,7 +99,7 @@ func main() {
 	svc := luggage.NewService(appCtx, cfg.TmpDir, cfg.SizeLimit, refDB, luggage.WithMetaStore(lmeta))
 
 	if cfg.LuggageExpirySweepOnce {
-		if err := runLuggageExpirySweepOnce(appCtx, svc, cfg.LuggageExpirySweepBatch); err != nil {
+		if err := runLuggageExpirySweepOnce(appCtx, svc, st, cfg.LuggageExpirySweepBatch); err != nil {
 			fmt.Fprintf(os.Stderr, "luggage expiry sweep: %v\n", err)
 			os.Exit(1)
 		}
@@ -107,18 +107,38 @@ func main() {
 		return
 	}
 
-	startLuggageExpirySweepLoop(appCtx, svc, cfg.LuggageExpirySweepInterval, cfg.LuggageExpirySweepBatch)
+	if cfg.LuggageExpirySweepInterval > 0 {
+		startLuggageExpirySweepLoop(appCtx, svc, st, cfg.LuggageExpirySweepInterval, cfg.LuggageExpirySweepBatch)
+	} else {
+		startSessionCleanupLoop(appCtx, st, 15*time.Minute)
+	}
 
 	legacyToken, err := readBearerToken(cfg.TokenPath)
 	if err != nil {
 		log.Printf("token: %v", err)
 	}
 
+	oauthH, err := auth.NewOAuth(appCtx, &cfg, st)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "oauth: %v\n", err)
+		os.Exit(1)
+	}
+
+	sessionCookieOpts := auth.SessionCookieOptions{
+		Secure:  cfg.CookieSecure,
+		TTL:     cfg.SessionTTL,
+		Sliding: cfg.SessionSliding,
+	}
+
 	h := &Handlers{
-		Svc:            svc,
-		Store:          st,
-		CookieSecure:   cfg.CookieSecure,
-		MaxUploadBytes: cfg.SizeLimit,
+		Svc:               svc,
+		Store:             st,
+		OAuth:             oauthH,
+		LegacyToken:       legacyToken,
+		SessionCookieOpts: sessionCookieOpts,
+		ProviderName:      cfg.OIDCProviderName,
+		CookieSecure:      cfg.CookieSecure,
+		MaxUploadBytes:    cfg.SizeLimit,
 	}
 
 	r := newEngine(cfg.Release)
@@ -127,26 +147,28 @@ func main() {
 	api.GET("/health", h.GetHealth)
 	api.GET("/luggage/:key", h.GetLuggage)
 
-	oauthH, err := auth.NewOAuth(appCtx, &cfg, st)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "oauth: %v\n", err)
-		os.Exit(1)
-	}
+	api.GET("/auth/login", oauthH.Start)
+	api.GET("/auth/callback", oauthH.Callback)
+	// Legacy route aliases for existing Google OAuth redirect URIs.
 	api.GET("/auth/google", oauthH.Start)
 	api.GET("/auth/google/callback", oauthH.Callback)
+	api.GET("/auth/me", h.GetAuthMe)
+	api.POST("/auth/logout", h.PostAuthLogout)
 
 	protected := api.Group("")
-	protected.Use(auth.RequireUserOrLegacy(legacyToken, st, st))
+	protected.Use(auth.RequireUserOrLegacy(legacyToken, st, st, sessionCookieOpts))
 	protected.POST("/luggage", h.PostLuggage)
 	protected.DELETE("/luggage/:key", h.DeleteLuggage)
 	protected.GET("/stat", h.GetStat)
-	protected.POST("/auth/logout", h.PostAuthLogout)
 	protected.GET("/api-keys", h.GetAPIKeys)
 	protected.POST("/api-keys", h.PostAPIKey)
 	protected.DELETE("/api-keys/:id", h.DeleteAPIKey)
+	protected.GET("/sessions", h.GetSessions)
+	protected.DELETE("/sessions", h.DeleteSessions)
+	protected.DELETE("/sessions/:id", h.DeleteSessionByID)
 
 	admin := api.Group("/admin")
-	admin.Use(auth.RequireUserOrLegacy(legacyToken, st, st))
+	admin.Use(auth.RequireUserOrLegacy(legacyToken, st, st, sessionCookieOpts))
 	admin.Use(auth.RequireAdmin())
 	admin.GET("/users", h.AdminListUsers)
 	admin.PATCH("/users/:id", h.AdminPatchUser)
@@ -188,7 +210,7 @@ func main() {
 	}
 }
 
-func runLuggageExpirySweepOnce(ctx context.Context, svc *luggage.Service, batch int) error {
+func runLuggageExpirySweepOnce(ctx context.Context, svc *luggage.Service, st *store.Store, batch int) error {
 	const maxRounds = 100000
 	for round := 0; round < maxRounds; round++ {
 		examined, _, err := svc.SweepExpired(ctx, time.Now().UTC(), batch)
@@ -196,13 +218,19 @@ func runLuggageExpirySweepOnce(ctx context.Context, svc *luggage.Service, batch 
 			return err
 		}
 		if examined == 0 {
-			return nil
+			break
+		}
+		if round == maxRounds-1 {
+			return fmt.Errorf("exceeded %d sweep rounds without emptying the expired queue", maxRounds)
 		}
 	}
-	return fmt.Errorf("exceeded %d sweep rounds without emptying the expired queue", maxRounds)
+	if _, err := st.DeleteExpiredSessions(ctx); err != nil {
+		return fmt.Errorf("delete expired sessions: %w", err)
+	}
+	return nil
 }
 
-func startLuggageExpirySweepLoop(ctx context.Context, svc *luggage.Service, interval time.Duration, batch int) {
+func startLuggageExpirySweepLoop(ctx context.Context, svc *luggage.Service, st *store.Store, interval time.Duration, batch int) {
 	if interval <= 0 {
 		return
 	}
@@ -212,6 +240,33 @@ func startLuggageExpirySweepLoop(ctx context.Context, svc *luggage.Service, inte
 		run := func() {
 			if _, _, err := svc.SweepExpired(ctx, time.Now().UTC(), batch); err != nil {
 				log.Printf("luggage expiry sweep: %v", err)
+			}
+			if _, err := st.DeleteExpiredSessions(ctx); err != nil {
+				log.Printf("session cleanup: %v", err)
+			}
+		}
+		run()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
+}
+
+func startSessionCleanupLoop(ctx context.Context, st *store.Store, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		run := func() {
+			if _, err := st.DeleteExpiredSessions(ctx); err != nil {
+				log.Printf("session cleanup: %v", err)
 			}
 		}
 		run()

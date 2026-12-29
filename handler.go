@@ -20,10 +20,37 @@ import (
 
 // Handlers wires HTTP entrypoints to the luggage service.
 type Handlers struct {
-	Svc            *luggage.Service
-	Store          *store.Store // PostgreSQL (required at process startup)
-	CookieSecure   bool         // forwarded from config for auth cookie flags
-	MaxUploadBytes int          // global cap from -l / env; per-user cap is the lesser of this and DB quotas
+	Svc               *luggage.Service
+	Store             *store.Store // PostgreSQL (required at process startup)
+	OAuth             *auth.OAuth
+	LegacyToken       string
+	SessionCookieOpts auth.SessionCookieOptions
+	ProviderName      string
+	CookieSecure      bool // forwarded from config for auth cookie flags
+	MaxUploadBytes    int  // global cap from -l / env; per-user cap is the lesser of this and DB quotas
+}
+
+// AuthUser is the signed-in principal summary returned by GET /api/v1/auth/me.
+type AuthUser struct {
+	ID          int64  `json:"id"`
+	Email       string `json:"email"`
+	DisplayName string `json:"displayName,omitempty"`
+	PictureURL  string `json:"pictureUrl,omitempty"`
+	Role        string `json:"role"`
+}
+
+// AuthMeResponse describes current authentication status and OIDC login metadata.
+type AuthMeResponse struct {
+	Authenticated bool      `json:"authenticated"`
+	ProviderName  string    `json:"providerName,omitempty"`
+	LoginURL      string    `json:"loginUrl"`
+	AuthMethod    string    `json:"authMethod,omitempty"`
+	User          *AuthUser `json:"user,omitempty"`
+}
+
+// LogoutResponse is returned with 200 OK from POST /api/v1/auth/logout when IdP RP-Initiated Logout is enabled.
+type LogoutResponse struct {
+	LogoutURL string `json:"logoutUrl"`
 }
 
 // CreateAPIKeyResponse is returned from POST /api/v1/api-keys (plaintext secret only once in `key`).
@@ -37,7 +64,7 @@ type CreateAPIKeyResponse struct {
 
 // PostLuggage handles file upload
 // @Summary      Upload a file
-// @Description  Upload a file and get a unique key. Requires session cookie (after Google login), `Authorization: Bearer concierge_…` user API key (database mode), or legacy Bearer token. Owner is the logged-in user; legacy uploads use owner 0.
+// @Description  Upload a file and get a unique key. Requires session cookie (after OIDC login), `Authorization: Bearer concierge_…` user API key (database mode), or legacy Bearer token. Owner is the logged-in user; legacy uploads use owner 0.
 // @Tags         luggage
 // @Accept       multipart/form-data
 // @Produce      json
@@ -317,32 +344,198 @@ func (h *Handlers) GetStat(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+// GetAuthMe returns the current authentication status, user profile, and login metadata.
+// @Summary      Get current auth status
+// @Description  Returns whether the caller is authenticated, how they authenticated, and the user summary. Never returns 401.
+// @Tags         auth
+// @Produce      json
+// @Success      200  {object}  main.AuthMeResponse
+// @Router       /auth/me [get]
+func (h *Handlers) GetAuthMe(c *gin.Context) {
+	resp := AuthMeResponse{
+		Authenticated: false,
+		ProviderName:  h.ProviderName,
+		LoginURL:      "/api/v1/auth/login",
+	}
+	if !auth.AuthenticateRequest(c, h.LegacyToken, h.Store, h.Store, h.SessionCookieOpts) {
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+	resp.AuthMethod = auth.AuthMethod(c)
+	if auth.IsLegacyBearer(c) {
+		resp.Authenticated = true
+		resp.User = &AuthUser{
+			ID:    0,
+			Email: "legacy-token",
+			Role:  auth.RoleAdmin,
+		}
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+	uid, ok := auth.UserID(c)
+	if !ok {
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+	u, err := h.Store.UserByID(c.Request.Context(), uid)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if u == nil || u.Disabled {
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+	resp.Authenticated = true
+	resp.User = &AuthUser{
+		ID:          u.ID,
+		Email:       u.Email,
+		DisplayName: u.DisplayName,
+		PictureURL:  u.PictureURL,
+		Role:        u.Role,
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
 // PostAuthLogout ends the current DB session (clears cookie even if no session row exists).
 // @Summary      Log out
-// @Description  Deletes the server-side session for the concierge_session cookie.
+// @Description  Deletes the server-side session for the concierge_session cookie and clears the cookie. Returns 200 with logoutUrl when RP-Initiated Logout is enabled, otherwise 204.
 // @Tags         auth
-// @Security     BearerAuth
+// @Produce      json
+// @Success      200  {object}  main.LogoutResponse
 // @Success      204  "No content"
 // @Router       /auth/logout [post]
 func (h *Handlers) PostAuthLogout(c *gin.Context) {
-	rawHex, err := c.Cookie(auth.SessionCookieName())
-	if err != nil || rawHex == "" {
+	var idToken string
+	if rawHex, err := c.Cookie(auth.SessionCookieName()); err == nil && rawHex != "" {
+		if raw, decErr := hex.DecodeString(rawHex); decErr == nil && len(raw) > 0 {
+			if tok, delErr := h.Store.DeleteSessionReturningIDToken(c.Request.Context(), raw); delErr == nil {
+				idToken = tok
+			}
+		}
+	}
+	auth.ClearSessionCookie(c.Writer, h.CookieSecure)
+	if h.OAuth != nil {
+		if logoutURL := h.OAuth.BuildEndSessionURL(idToken); logoutURL != "" {
+			c.JSON(http.StatusOK, LogoutResponse{LogoutURL: logoutURL})
+			return
+		}
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// GetSessions lists active sessions for the signed-in user (not available for legacy bearer).
+// @Summary      List active sessions
+// @Description  Returns metadata for active sessions owned by the current user.
+// @Tags         sessions
+// @Produce      json
+// @Security     BearerAuth
+// @Security     SessionCookie
+// @Success      200  {array}   store.SessionMeta
+// @Failure      401  {object}  map[string]string
+// @Failure      500  {object}  map[string]string
+// @Router       /sessions [get]
+func (h *Handlers) GetSessions(c *gin.Context) {
+	if auth.IsLegacyBearer(c) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	uid, ok := auth.UserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	currentSessID, _ := auth.SessionID(c)
+	sessions, err := h.Store.ListUserSessions(c.Request.Context(), uid, currentSessID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, sessions)
+}
+
+// DeleteSessionByID revokes a single session owned by the current user.
+// @Summary      Revoke a session
+// @Description  Deletes a session by id if it belongs to the signed-in user. Clears the session cookie if revoking the current session.
+// @Tags         sessions
+// @Security     BearerAuth
+// @Security     SessionCookie
+// @Param        id   path      int64  true  "Session id"
+// @Success      204  "No content"
+// @Failure      400  {object}  map[string]string
+// @Failure      401  {object}  map[string]string
+// @Failure      404  {object}  map[string]string
+// @Failure      500  {object}  map[string]string
+// @Router       /sessions/{id} [delete]
+func (h *Handlers) DeleteSessionByID(c *gin.Context) {
+	if auth.IsLegacyBearer(c) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	uid, ok := auth.UserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	sessID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || sessID < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid session id"})
+		return
+	}
+	if err := h.Store.DeleteUserSessionByID(c.Request.Context(), uid, sessID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if currentSessID, hasCurr := auth.SessionID(c); hasCurr && currentSessID == sessID {
+		auth.ClearSessionCookie(c.Writer, h.CookieSecure)
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// DeleteSessions revokes all sessions for the current user, or all other sessions when others=true.
+// @Summary      Revoke multiple sessions
+// @Description  When query parameter others=true, revokes every session except the current cookie session. Otherwise revokes all sessions and clears the cookie.
+// @Tags         sessions
+// @Security     BearerAuth
+// @Security     SessionCookie
+// @Param        others  query     bool  false  "If true, keep only the current session"
+// @Success      204     "No content"
+// @Failure      400     {object}  map[string]string
+// @Failure      401     {object}  map[string]string
+// @Failure      500     {object}  map[string]string
+// @Router       /sessions [delete]
+func (h *Handlers) DeleteSessions(c *gin.Context) {
+	if auth.IsLegacyBearer(c) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	uid, ok := auth.UserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	if c.Query("others") == "true" {
+		currentSessID, hasCurr := auth.SessionID(c)
+		if !hasCurr || currentSessID < 1 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "current session required"})
+			return
+		}
+		if _, err := h.Store.DeleteOtherUserSessions(c.Request.Context(), uid, currentSessID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		c.Status(http.StatusNoContent)
 		return
 	}
-	raw, err := hex.DecodeString(rawHex)
-	if err == nil && len(raw) > 0 {
-		_ = h.Store.DeleteSession(c.Request.Context(), raw)
+	if _, err := h.Store.DeleteAllUserSessions(c.Request.Context(), uid); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     auth.SessionCookieName(),
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   h.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
-	})
+	auth.ClearSessionCookie(c.Writer, h.CookieSecure)
 	c.Status(http.StatusNoContent)
 }
 
@@ -365,14 +558,14 @@ func (h *Handlers) AdminListUsers(c *gin.Context) {
 	c.JSON(http.StatusOK, users)
 }
 
-// AdminPatchUser updates a user's role and/or per-user quotas (max pool bytes, max single file bytes, daily upload cap).
-// @Summary      Update user (role and quotas)
-// @Description  Sets role to admin or guest and/or storage quotas. Omitted fields are left unchanged. Cannot demote the last remaining admin. Defaults for new users: 100 MiB pool, 10 MiB per file, 10 uploads per UTC day.
+// AdminPatchUser updates a user's role, disabled flag, and/or per-user quotas (max pool bytes, max single file bytes, daily upload cap).
+// @Summary      Update user (role, status, and quotas)
+// @Description  Sets role to admin or guest, enables/disables the account, and/or updates storage quotas. Omitted fields are left unchanged. Cannot demote or disable the last remaining active admin. Defaults for new users: 100 MiB pool, 10 MiB per file, 10 uploads per UTC day.
 // @Tags         admin
 // @Security     BearerAuth
 // @Accept       json
 // @Param        id    path      int64   true  "User id"
-// @Param        body  body      object  true  "Payload"  example({"role":"guest","maxPoolBytes":104857600,"maxSingleFileBytes":10485760,"dailyMaxUploads":10})
+// @Param        body  body      object  true  "Payload"  example({"role":"guest","disabled":false,"maxPoolBytes":104857600,"maxSingleFileBytes":10485760,"dailyMaxUploads":10})
 // @Success      204   "No content"
 // @Failure      400   {object}  map[string]string
 // @Failure      403   {object}  map[string]string
@@ -388,6 +581,7 @@ func (h *Handlers) AdminPatchUser(c *gin.Context) {
 	}
 	var body struct {
 		Role               *string `json:"role"`
+		Disabled           *bool   `json:"disabled"`
 		MaxPoolBytes       *int64  `json:"maxPoolBytes"`
 		MaxSingleFileBytes *int64  `json:"maxSingleFileBytes"`
 		DailyMaxUploads    *int    `json:"dailyMaxUploads"`
@@ -396,7 +590,7 @@ func (h *Handlers) AdminPatchUser(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON body"})
 		return
 	}
-	if body.Role == nil && body.MaxPoolBytes == nil && body.MaxSingleFileBytes == nil && body.DailyMaxUploads == nil {
+	if body.Role == nil && body.Disabled == nil && body.MaxPoolBytes == nil && body.MaxSingleFileBytes == nil && body.DailyMaxUploads == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no fields to update"})
 		return
 	}
@@ -410,24 +604,41 @@ func (h *Handlers) AdminPatchUser(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		return
 	}
+	newRole := target.Role
 	if body.Role != nil {
-		role := strings.ToLower(strings.TrimSpace(*body.Role))
-		if role != auth.RoleAdmin && role != auth.RoleGuest {
+		newRole = strings.ToLower(strings.TrimSpace(*body.Role))
+		if newRole != auth.RoleAdmin && newRole != auth.RoleGuest {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "role must be admin or guest"})
 			return
 		}
-		if target.Role == auth.RoleAdmin && role == auth.RoleGuest {
-			n, err := h.Store.CountAdmins(ctx)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-				return
-			}
-			if n <= 1 {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "cannot demote the last admin"})
-				return
-			}
+	}
+	newDisabled := target.Disabled
+	if body.Disabled != nil {
+		newDisabled = *body.Disabled
+	}
+	if target.Role == auth.RoleAdmin && !target.Disabled && (newRole == auth.RoleGuest || newDisabled) {
+		n, err := h.Store.CountAdmins(ctx)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
 		}
-		if err := h.Store.SetUserRole(ctx, id, role); err != nil {
+		if n <= 1 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "cannot demote or disable the last active admin"})
+			return
+		}
+	}
+	if body.Role != nil {
+		if err := h.Store.SetUserRole(ctx, id, newRole); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	}
+	if body.Disabled != nil {
+		if err := h.Store.SetUserDisabled(ctx, id, newDisabled); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
