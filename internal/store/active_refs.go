@@ -7,11 +7,13 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/suapapa/concierge/internal/store/sqlcdb"
 )
 
 // ActiveRefDB stores per-key in-flight download counts in PostgreSQL for multi-instance consistency.
 type ActiveRefDB struct {
 	pool *pgxpool.Pool
+	q    *sqlcdb.Queries
 }
 
 // ActiveRefDB returns a DB-backed active reference counter. Caller must not use after Store.Close.
@@ -19,7 +21,10 @@ func (s *Store) ActiveRefDB() *ActiveRefDB {
 	if s == nil || s.pool == nil {
 		return nil
 	}
-	return &ActiveRefDB{pool: s.pool}
+	return &ActiveRefDB{
+		pool: s.pool,
+		q:    s.q,
+	}
 }
 
 // Read returns a copy of all keys with a positive reference count.
@@ -27,24 +32,18 @@ func (a *ActiveRefDB) Read(ctx context.Context) (map[string]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if a == nil || a.pool == nil {
+	if a == nil || a.q == nil {
 		return nil, fmt.Errorf("store: nil ActiveRefDB")
 	}
-	rows, err := a.pool.Query(ctx, `SELECT key, ref_count FROM luggage_active_refs WHERE ref_count > 0`)
+	rows, err := a.q.ListActiveRefs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make(map[string]int)
-	for rows.Next() {
-		var key string
-		var n int
-		if err := rows.Scan(&key, &n); err != nil {
-			return nil, err
-		}
-		out[key] = n
+	out := make(map[string]int, len(rows))
+	for _, r := range rows {
+		out[r.Key] = int(r.RefCount)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // Count returns the active reference count for key (0 if absent).
@@ -52,18 +51,17 @@ func (a *ActiveRefDB) Count(ctx context.Context, key string) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if a == nil || a.pool == nil {
+	if a == nil || a.q == nil {
 		return 0, fmt.Errorf("store: nil ActiveRefDB")
 	}
-	var n int
-	err := a.pool.QueryRow(ctx, `SELECT ref_count FROM luggage_active_refs WHERE key = $1`, key).Scan(&n)
+	n, err := a.q.GetActiveRefCount(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // Increment adds one active reference for key (requires a luggage_objects row for key).
@@ -71,14 +69,10 @@ func (a *ActiveRefDB) Increment(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if a == nil || a.pool == nil {
+	if a == nil || a.q == nil {
 		return fmt.Errorf("store: nil ActiveRefDB")
 	}
-	_, err := a.pool.Exec(ctx, `
-		INSERT INTO luggage_active_refs (key, ref_count) VALUES ($1, 1)
-		ON CONFLICT (key) DO UPDATE SET ref_count = luggage_active_refs.ref_count + 1`,
-		key)
-	return err
+	return a.q.IncrementActiveRef(ctx, key)
 }
 
 // Decrement removes one active reference for key (no-op if key is absent).
@@ -86,7 +80,7 @@ func (a *ActiveRefDB) Decrement(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if a == nil || a.pool == nil {
+	if a == nil || a.pool == nil || a.q == nil {
 		return fmt.Errorf("store: nil ActiveRefDB")
 	}
 	tx, err := a.pool.Begin(ctx)
@@ -95,10 +89,8 @@ func (a *ActiveRefDB) Decrement(ctx context.Context, key string) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var n int
-	err = tx.QueryRow(ctx, `
-		UPDATE luggage_active_refs SET ref_count = ref_count - 1
-		WHERE key = $1 RETURNING ref_count`, key).Scan(&n)
+	qtx := a.q.WithTx(tx)
+	n, err := qtx.DecrementActiveRef(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tx.Commit(ctx)
 	}
@@ -106,7 +98,7 @@ func (a *ActiveRefDB) Decrement(ctx context.Context, key string) error {
 		return err
 	}
 	if n <= 0 {
-		if _, err := tx.Exec(ctx, `DELETE FROM luggage_active_refs WHERE key = $1`, key); err != nil {
+		if err := qtx.DeleteActiveRef(ctx, key); err != nil {
 			return err
 		}
 	}
@@ -118,9 +110,8 @@ func (a *ActiveRefDB) DeleteKey(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if a == nil || a.pool == nil {
+	if a == nil || a.q == nil {
 		return fmt.Errorf("store: nil ActiveRefDB")
 	}
-	_, err := a.pool.Exec(ctx, `DELETE FROM luggage_active_refs WHERE key = $1`, key)
-	return err
+	return a.q.DeleteActiveRef(ctx, key)
 }

@@ -127,4 +127,4 @@ Swagger UI is available in non-release mode (`-r` not set).
 
 ## Docs for contributors
 
-Behavior, flags, and layout for agents: **`AGENTS.md`**. When you change user-visible run steps or APIs, keep **README** and **AGENTS** in sync.
+Behavior, flags, and layout for agents: **`AGENTS.md`**. Database schema migrations use **`goose`** (`pressly/goose/v3`, `internal/store/migrations/*.sql`, CLI helpers `make migrate-status|up|down`), and database queries are generated with **`sqlc`** (`sqlc.yaml`, `internal/store/queries/*.sql` → `internal/store/sqlcdb/*.go`; regenerate with `make sqlc` and validate with `make sqlc-vet`). When you change user-visible run steps or APIs, keep **README** and **AGENTS** in sync.

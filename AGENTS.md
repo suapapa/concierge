@@ -33,7 +33,8 @@ Module path: `github.com/suapapa/concierge`.
 | `fe/` | Vite + React + TypeScript dashboard: `GET /api/v1/auth/me` bootstrap, `auth_error` redirect banner handling, header user/role badge, `GET /api/v1/stat`, upload, delete, copy public URLs, 401 auto sign-out reset, and a header Settings toggle (next to Sign Out) that opens a dedicated settings view for API keys, active sessions, and admin “Users & quotas” (including account Active/Disabled status); `npm run dev` proxies `/api` to Concierge (see `fe/.env.example`) |
 | `fe/public/` | Root static assets (favicon, Apple touch icon); Vite copies into `fe/dist` on build (`index.html` links them under `/`) |
 | `internal/config` | `Config`, flags, `ApplyEnv()` for `CONCIERGE_*` variables (generic `OIDC_*`, session sliding/max TTL, legacy `GOOGLE_*` fallbacks) |
-| `internal/store` | PostgreSQL pool, embedded migrations, OIDC user (`(oidc_issuer, oidc_subject)`) / session (sliding + absolute expiry, metadata, cleanup, revoke) / API-key CRUD, `LookupAPIKey` (rejects disabled users), `SetUserDisabled`, per-user quotas + daily upload reservation, **`luggage_objects`** CRUD/list/sum/`ListLuggageKeysExpiredBefore`, index on **`expires_at`**, **`ActiveRefDB`** (`luggage_active_refs` increment/decrement/read) |
+| `internal/store` | PostgreSQL pool, **goose** embedded migrations (`internal/store/migrations/`, `goose_db_version`), **sqlc** queries (`internal/store/queries/` → generated `internal/store/sqlcdb/`), OIDC user (`(oidc_issuer, oidc_subject)`) / session (sliding + absolute expiry, metadata, cleanup, revoke) / API-key CRUD, `LookupAPIKey` (rejects disabled users), `SetUserDisabled`, per-user quotas + daily upload reservation, **`luggage_objects`** CRUD/list/sum/`ListLuggageKeysExpiredBefore`, index on **`expires_at`**, **`ActiveRefDB`** (`luggage_active_refs` increment/decrement/read) |
+| `sqlc.yaml` | `sqlc` v2 config (`pgx/v5`, `emit_interface`, `emit_json_tags`, `emit_empty_slices`, `emit_pointers_for_null_types`, `timestamptz` → `time.Time` overrides) generating `internal/store/sqlcdb` from `internal/store/migrations` and `internal/store/queries` |
 | `internal/luggagestore` | `Meta` implements `luggage.MetaStore` (Put/Get/Delete/List); **`BackfillYAMLToDB`** for legacy sidecars |
 | `internal/auth` | Generic OIDC discovery login/callback (`go-oidc/v3` + `oauth2` PKCE S256, cookie-bound signed `concierge_oidc_tx` carrying `state`/`nonce`/`code_verifier`, `email_verified` bootstrap-admin guard, optional RP-Initiated Logout URL builder), `AuthenticateRequest` / `RequireUserOrLegacy` (legacy Bearer → API key → session with sliding touch) / `RequireAdmin` |
 | `internal/activerefs` | File-backed `ActiveRefKeeper` for **unit tests** only (YAML + flock); production uses **`store.ActiveRefDB`** |
@@ -53,6 +54,14 @@ golangci-lint run ./...   # or: make lint
 ```
 
 Frontend (`fe/`): `npm install`, `npm run dev`, `npm run build` (TypeScript check + Vite bundle to `fe/dist/`).
+
+Regenerate `sqlc` code after editing `internal/store/migrations/*.sql` or `internal/store/queries/*.sql` (do not hand-edit `internal/store/sqlcdb/*.go`):
+
+```sh
+make sqlc
+make sqlc-vet
+# requires: brew install sqlc
+```
 
 Regenerate API docs after changing handler Swagger comments or `internal/luggage` / `internal/store` types referenced in annotations:
 
@@ -77,7 +86,7 @@ make swagger
 - CLI flags: `-t` temp dir, `-l` max upload bytes (default equals `internal/store.DefaultMaxSingleFileBytes`, 10 MiB, so it does not undercut new-user DB single-file quotas; tighten with `-l` for a lower global ceiling), `-p` port, `-r` release mode, `-token` legacy bearer token file path, **`-luggage-expiry-sweep-interval`** (default `1m`, `0` disables in-process periodic sweep), **`-luggage-expiry-sweep-once`** (sweep until no expired rows then exit; no HTTP; minimal validate: DB + tmp + size limit), **`-luggage-expiry-sweep-batch`** (default `500`, max keys per DB query) (see `main.go` / README).
 - Environment: `CONCIERGE_*` — see `internal/config/env.go`, `.env.sample`, and README (Compose quick start) for **`DATABASE_URL` (required)**, generic OIDC (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL`, `OIDC_SCOPES`, `OIDC_PROVIDER_NAME`, `OIDC_END_SESSION`, `OIDC_POST_LOGOUT_REDIRECT_URL`, plus legacy `GOOGLE_*` / `OAUTH_REDIRECT_URL` fallbacks), `SESSION_SECRET`, `SESSION_TTL`, `SESSION_MAX_TTL`, `SESSION_SLIDING`, **`LUGGAGE_BACKFILL`** (one-shot yaml import), **`LUGGAGE_EXPIRY_SWEEP_INTERVAL`**, **`LUGGAGE_EXPIRY_SWEEP_ONCE`**, **`LUGGAGE_EXPIRY_SWEEP_BATCH`**, `BOOTSTRAP_ADMIN_EMAILS`, `POST_LOGIN_REDIRECT`, `COOKIE_SECURE`, `STATIC_UI_DIR`, `TMP_DIR`, `TOKEN_PATH`.
 - **Legacy bearer token**: optional file at `-token` / `TokenPath` default `/secret/token`. When present, its value is matched first against `Authorization: Bearer …` and, if it matches, the request is treated as **admin** (user id 0 for uploads). Non-matching `Bearer` values starting with `concierge_` are looked up as **user API keys** (role from `users.role`); otherwise the **session cookie** is used. Missing or empty token file means no legacy token.
-- **Migrations**: Embedded SQL under `internal/store/migrations`; `Store.Migrate` runs on every startup. Migrations use `IF NOT EXISTS` so they are safe to re-run.
+- **Migrations**: Embedded SQL under `internal/store/migrations` managed by **`github.com/pressly/goose/v3`** (`-- +goose Up` / `-- +goose Down`, tracked in `goose_db_version`). `Store.Migrate` runs `goose.NewProvider(goose.DialectPostgres, stdlib.OpenDBFromPool(s.pool), subFS).Up(ctx)` on every startup. CLI helpers: `make migrate-status`, `make migrate-up`, `make migrate-down` (requires `brew install goose`). Note: `sqlc` parses the same directory and ignores everything after `-- +goose Down`.
 
 ## Skills / deeper Go guidance
 

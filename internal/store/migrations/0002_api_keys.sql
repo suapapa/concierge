@@ -1,3 +1,4 @@
+-- +goose Up
 -- Per-user API keys (Bearer `concierge_...`); only SHA-256 hash is stored.
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -11,3 +12,6 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 
 CREATE INDEX IF NOT EXISTS api_keys_user_id_idx ON api_keys (user_id);
+
+-- +goose Down
+DROP TABLE IF EXISTS api_keys;

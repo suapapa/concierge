@@ -1,3 +1,4 @@
+-- +goose Up
 -- Generic OIDC identities, user disable flag, and session lifecycle/metadata fields.
 
 ALTER TABLE users
@@ -31,3 +32,18 @@ WHERE absolute_expires_at IS NULL;
 
 ALTER TABLE sessions
     ALTER COLUMN absolute_expires_at SET NOT NULL;
+
+-- +goose Down
+ALTER TABLE sessions
+    DROP COLUMN IF EXISTS id_token,
+    DROP COLUMN IF EXISTS ip_address,
+    DROP COLUMN IF EXISTS user_agent,
+    DROP COLUMN IF EXISTS last_used_at,
+    DROP COLUMN IF EXISTS absolute_expires_at;
+
+DROP INDEX IF EXISTS users_oidc_issuer_subject_uidx;
+
+ALTER TABLE users
+    DROP COLUMN IF EXISTS disabled,
+    DROP COLUMN IF EXISTS oidc_subject,
+    DROP COLUMN IF EXISTS oidc_issuer;

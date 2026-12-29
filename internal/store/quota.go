@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/suapapa/concierge/internal/store/sqlcdb"
 )
 
 // Default quota values (must match migration defaults).
@@ -21,7 +22,7 @@ var ErrDailyUploadQuotaExceeded = errors.New("store: daily upload quota exceeded
 // ReserveDailyUpload increments today's upload counter after verifying the user is under the daily cap.
 // Call ReleaseDailyUpload if the subsequent upload fails after this succeeds.
 func (s *Store) ReserveDailyUpload(ctx context.Context, userID int64) error {
-	if s == nil || s.pool == nil {
+	if s == nil || s.pool == nil || s.q == nil {
 		return fmt.Errorf("store: nil")
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -30,22 +31,16 @@ func (s *Store) ReserveDailyUpload(ctx context.Context, userID int64) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var maxDaily int
-	if err := tx.QueryRow(ctx, `
-		SELECT quota_daily_max_uploads FROM users WHERE id = $1 FOR UPDATE`, userID,
-	).Scan(&maxDaily); err != nil {
+	qtx := s.q.WithTx(tx)
+	maxDaily, err := qtx.LockUserDailyQuota(ctx, userID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pgx.ErrNoRows
 		}
 		return err
 	}
 
-	var count int
-	err = tx.QueryRow(ctx, `
-		SELECT upload_count FROM user_daily_uploads
-		WHERE user_id = $1 AND upload_date = (timezone('UTC', now()))::date
-		FOR UPDATE`, userID,
-	).Scan(&count)
+	count, err := qtx.LockUserDailyUploadCount(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		count = 0
 	} else if err != nil {
@@ -56,12 +51,7 @@ func (s *Store) ReserveDailyUpload(ctx context.Context, userID int64) error {
 		return ErrDailyUploadQuotaExceeded
 	}
 
-	_, err = tx.Exec(ctx, `
-		INSERT INTO user_daily_uploads (user_id, upload_date, upload_count)
-		VALUES ($1, (timezone('UTC', now()))::date, 1)
-		ON CONFLICT (user_id, upload_date) DO UPDATE
-		SET upload_count = user_daily_uploads.upload_count + 1`, userID)
-	if err != nil {
+	if err := qtx.IncrementUserDailyUpload(ctx, userID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -69,36 +59,30 @@ func (s *Store) ReserveDailyUpload(ctx context.Context, userID int64) error {
 
 // ReleaseDailyUpload decrements today's counter after a failed upload (best-effort).
 func (s *Store) ReleaseDailyUpload(ctx context.Context, userID int64) error {
-	if s == nil || s.pool == nil {
+	if s == nil || s.q == nil {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `
-		UPDATE user_daily_uploads
-		SET upload_count = GREATEST(0, upload_count - 1)
-		WHERE user_id = $1 AND upload_date = (timezone('UTC', now()))::date`, userID)
-	return err
+	return s.q.DecrementUserDailyUpload(ctx, userID)
 }
 
 // UpdateUserQuotas sets all three quota columns for a user (full replace).
 func (s *Store) UpdateUserQuotas(ctx context.Context, userID int64, maxPool, maxSingle int64, daily int) error {
-	if s == nil || s.pool == nil {
+	if s == nil || s.q == nil {
 		return fmt.Errorf("store: nil")
 	}
 	if err := validateQuotaTriple(maxPool, maxSingle, daily); err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE users SET
-			quota_max_pool_bytes = $2,
-			quota_max_single_file_bytes = $3,
-			quota_daily_max_uploads = $4,
-			updated_at = now()
-		WHERE id = $1`,
-		userID, maxPool, maxSingle, daily)
+	affected, err := s.q.UpdateUserQuotas(ctx, sqlcdb.UpdateUserQuotasParams{
+		ID:                      userID,
+		QuotaMaxPoolBytes:       maxPool,
+		QuotaMaxSingleFileBytes: maxSingle,
+		QuotaDailyMaxUploads:    int32(daily), //nolint:gosec // bounded by validateQuotaTriple (<= 1_000_000)
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return pgx.ErrNoRows
 	}
 	return nil

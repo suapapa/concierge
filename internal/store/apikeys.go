@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/suapapa/concierge/internal/store/sqlcdb"
 )
 
 const apiKeyPrefix = "concierge_"
@@ -24,7 +25,7 @@ type APIKeyMeta struct {
 
 // CreateAPIKey generates a new secret, stores its hash, and returns metadata plus the plaintext secret once.
 func (s *Store) CreateAPIKey(ctx context.Context, userID int64, label string) (*APIKeyMeta, string, error) {
-	if s == nil || s.pool == nil {
+	if s == nil || s.q == nil {
 		return nil, "", pgx.ErrNoRows
 	}
 	raw := make([]byte, 32)
@@ -36,55 +37,61 @@ func (s *Store) CreateAPIKey(ctx context.Context, userID int64, label string) (*
 	if len(prefix) > 20 {
 		prefix = prefix[:20]
 	}
-	label = strings.TrimSpace(label)
 	sum := sha256.Sum256([]byte(secret))
 
-	var m APIKeyMeta
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO api_keys (user_id, token_hash, prefix, label)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id, prefix, COALESCE(label,''), created_at, last_used_at`,
-		userID, sum[:], prefix, nullIfEmpty(label),
-	).Scan(&m.ID, &m.Prefix, &m.Label, &m.CreatedAt, &m.LastUsedAt)
+	row, err := s.q.CreateAPIKey(ctx, sqlcdb.CreateAPIKeyParams{
+		UserID:    userID,
+		TokenHash: sum[:],
+		Prefix:    prefix,
+		Label:     ptrIfNonEmpty(label),
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	return &m, secret, nil
+	return &APIKeyMeta{
+		ID:         row.ID,
+		Prefix:     row.Prefix,
+		Label:      row.Label,
+		CreatedAt:  row.CreatedAt,
+		LastUsedAt: row.LastUsedAt,
+	}, secret, nil
 }
 
 // ListAPIKeys returns metadata for keys owned by the user.
 func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyMeta, error) {
-	if s == nil || s.pool == nil {
+	if s == nil || s.q == nil {
 		return nil, pgx.ErrNoRows
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, prefix, COALESCE(label,''), created_at, last_used_at
-		FROM api_keys WHERE user_id = $1 ORDER BY id DESC`, userID)
+	rows, err := s.q.ListAPIKeys(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []APIKeyMeta
-	for rows.Next() {
-		var m APIKeyMeta
-		if err := rows.Scan(&m.ID, &m.Prefix, &m.Label, &m.CreatedAt, &m.LastUsedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
+	out := make([]APIKeyMeta, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, APIKeyMeta{
+			ID:         r.ID,
+			Prefix:     r.Prefix,
+			Label:      r.Label,
+			CreatedAt:  r.CreatedAt,
+			LastUsedAt: r.LastUsedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // DeleteAPIKey removes a key row if it belongs to the user.
 func (s *Store) DeleteAPIKey(ctx context.Context, userID, keyID int64) error {
-	if s == nil || s.pool == nil {
+	if s == nil || s.q == nil {
 		return pgx.ErrNoRows
 	}
-	tag, err := s.pool.Exec(ctx, `DELETE FROM api_keys WHERE id = $1 AND user_id = $2`, keyID, userID)
+	affected, err := s.q.DeleteAPIKey(ctx, sqlcdb.DeleteAPIKeyParams{
+		ID:     keyID,
+		UserID: userID,
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return pgx.ErrNoRows
 	}
 	return nil
@@ -92,7 +99,7 @@ func (s *Store) DeleteAPIKey(ctx context.Context, userID, keyID int64) error {
 
 // LookupAPIKey validates a plaintext secret, updates last_used_at, and returns the owning user id and role.
 func (s *Store) LookupAPIKey(ctx context.Context, rawSecret string) (userID int64, role string, err error) {
-	if s == nil || s.pool == nil {
+	if s == nil || s.q == nil {
 		return 0, "", pgx.ErrNoRows
 	}
 	rawSecret = strings.TrimSpace(rawSecret)
@@ -100,12 +107,9 @@ func (s *Store) LookupAPIKey(ctx context.Context, rawSecret string) (userID int6
 		return 0, "", pgx.ErrNoRows
 	}
 	sum := sha256.Sum256([]byte(rawSecret))
-	err = s.pool.QueryRow(ctx, `
-		UPDATE api_keys k
-		SET last_used_at = now()
-		FROM users u
-		WHERE k.token_hash = $1 AND u.id = k.user_id AND u.disabled = FALSE
-		RETURNING u.id, u.role`, sum[:],
-	).Scan(&userID, &role)
-	return userID, role, err
+	row, err := s.q.LookupAPIKey(ctx, sum[:])
+	if err != nil {
+		return 0, "", err
+	}
+	return row.UserID, row.Role, nil
 }
