@@ -7,7 +7,7 @@ COPY fe/ ./
 RUN npm run build
 
 # Go binary + Swagger
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /app
 
